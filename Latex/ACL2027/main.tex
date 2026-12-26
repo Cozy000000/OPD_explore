@@ -1,0 +1,442 @@
+\documentclass[11pt]{article}
+\usepackage[review]{acl}
+\usepackage{newtxtext,latexsym}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{microtype,graphicx,booktabs,amsmath,amssymb}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\Prob}{\mathbb{P}}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\norm}[1]{\lVert#1\rVert}
+\newcommand{\KL}{\mathrm{KL}}
+\title{Which Tokens Count When Rollouts Stop Early?\\Preserving Batch Gradients in On-Policy Distillation}
+\author{Anonymous ACL submission}
+\begin{document}
+\maketitle
+\begin{abstract}
+Early stopping changes both the tokens a student learns from and the denominator of its loss. Can a truncated rollout recover the mean gradient of a batch whose final token count is unknown? We characterize when a shared random cutoff admits nonnegative, normalized, capped weights that recover this gradient in expectation. A linear-time construction maximizes expected coverage for every response-length vector at fixed planned depth. On two A800 GPUs, reallocating weight at unchanged cutoffs reduces gradient mean squared error by 12.8\% on GSM8K and 5.5\% on a local MATH subset. On MATH, raising the generation limit from 256 to 1,024 changes the throughput effect of truncation from $-3.6\%$ to $+18.1\%$. Across 96 training runs, reweighting improves late teacher agreement over direct averaging consistently on GSM8K but inconsistently on MATH. Early and overall agreement worsen in every GSM8K seed. Neither task shows a clear accuracy gain.
+\end{abstract}
+
+\section{Introduction}
+
+In on-policy distillation, a student generates its own responses and learns from teacher distributions on the prefixes it visits \citep{agarwal}. An early cutoff can eliminate expensive decoding rounds. In a synchronous batch, its effect depends on how many responses would still be active. Removing the last 64 rounds may discard only a handful of tokens from one long solution or an entire calculation from every solution in the batch.
+
+The same distinction matters statistically. Suppose two responses contain 2 and 6 tokens. The full loss assigns each token weight $1/8$. If generation stops after two rounds, averaging the four observed tokens assigns each weight $1/4$. Even with a known probability of reaching each round, the student cannot read the final denominator from this prefix. A different pair of responses could have ended after three rounds.
+
+Recent work studies partial rollouts \citep{partial}, inverse-probability weighting of gradient sums \citep{stopd}, and shared stochastic horizons \citep{shopd}. We study the gradient of a particular training objective, the average over all valid tokens in the \emph{current} batch through natural termination or a fixed length limit. Every realized update must distribute unit mass, and no token may receive more than a prescribed multiple of its full-batch weight. These constraints matter for controlling the scale of individual estimates. They also rule out some otherwise attractive stopping laws.
+
+We make three contributions. First, we reduce feasibility for all possible end-of-sequence (EOS) patterns to a finite set of inequalities. A single construction transfers allocations on equal-length responses to batches with arbitrary EOS times. Second, we derive a distribution over cutoffs that maximizes expected coverage simultaneously for every length vector. Given this distribution, we reduce weight concentration with an online projection that only needs prefix counts. Third, we separate the effects of stopping and weighting using matched states, exact integration over cutoff outcomes, and independently evolving students. In a controlled length sweep, the same task can switch from losing to gaining throughput. In training, the advantage of reweighting depends on both the position evaluated and the model that generated its prefix.
+
+\section{Which gradient should a prefix recover?}
+\label{sec:target}
+
+Fix a batch of prompts, model parameters, and the random draws that the student would use through the response limit $K$. Let $L_b \in \{1,\ldots,K\}$ be the resulting response length, counting EOS if generated. Write $D_h$ for the set of positions observed through round $h$, and define
+\[
+ n_h=\sum_b\min(L_b,h), \qquad N=n_K.
+\]
+At a fixed prefix corresponding to position $i$, let $p_{\theta,i}$ and $q_i$ denote student and frozen teacher distributions over the full vocabulary. We use
+\begin{align}
+ g_i&=\nabla_\theta\KL(p_{\theta,i}\Vert q_i),\nonumber\\
+ G&=\frac{1}{N}\sum_{i\in D_K}g_i .
+ \label{eq:target}
+\end{align}
+This is the gradient used in a supervised update on the sampled histories. We stop gradients through sampling and the histories themselves. Differentiating the distribution of future prefixes would define a different objective.
+
+A shared cutoff $H$ is drawn before generation, independently of the latent responses, with probabilities $\pi_h$. At $H=h$, the estimator chooses weights $w_i(h)$ using the visible prefix and sets weights outside $D_h$ to zero. We require
+\begin{align}
+ \sum_i w_i(h)&=1,\quad 0\le w_i(h)\le W/N,\nonumber\\
+ \E_H[w_i(H)]&=1/N \quad (i\in D_K).
+ \label{eq:constraints}
+\end{align}
+Here $W\ge1$. The cap uses the eventual count, unavailable to the rule on short branches. Equation~\ref{eq:constraints} ensures that $\widehat G=\sum_i w_i(H)g_i$ recovers $G$ in conditional expectation for every possible array of position gradients. Taking the array to consist of coordinate indicators proves the converse for weights independent of that array. The guarantee concerns the first moment of the gradient. AdamW updates depend also on squared gradients and subsequent sampled histories.
+
+\paragraph{A two-cutoff example.}
+Suppose the early cutoff is $h$, taken with probability $a$, and otherwise the batch runs to $K$. Let $P_h$ denote the uniform probability vector on $D_h$, extended by zeros. On the early branch use $P_h$. On the full branch use $(P_K-aP_h)/(1-a)$. This cancels the extra mass on early tokens. Nonnegativity requires $a\le n_h/N$. The worst-case lower bound $n_h/N\ge h/K$ is known even before sampling. More than two cutoffs require coordinating how much mass remains for each unseen suffix.
+
+\section{Designing a shared cutoff}
+\label{sec:design}
+
+\paragraph{Theorem 1 (feasibility).}
+Assume that a batch in which every response reaches $K$ is possible. A rule satisfying Equation~\ref{eq:constraints} on all length vectors exists if and only if $hW\ge K$ whenever $\pi_h>0$, and for every integer $0\le r<K$,
+\begin{equation}
+ \sum_{h>r}\pi_h\min\left\{1,\frac{(h-r)W}{K}\right\}
+ \ge \frac{K-r}{K}.
+ \label{eq:suffix}
+\end{equation}
+
+\paragraph{Proof.}
+Consider a full-length batch. The cap permits at most $W/K$ mass per round. An outcome must place unit mass by round $h$, and the suffix after round $r$ must receive expected mass $(K-r)/K$. These give the two necessary conditions.
+
+For sufficiency, send mass $\pi_h$ through row $h$ of a flow network to columns $j\le h$, each edge having capacity $\pi_h W/K$. Each column must receive $1/K$. For a set of columns $S$, the largest total supply into it is
+\[
+ \sum_h\pi_h\min\{1, |S\cap[1,h]|W/K\}.
+\]
+Among sets of the same size, the last $|S|$ columns minimize every term. The max-flow min-cut conditions therefore reduce to Equation~\ref{eq:suffix}. Divide the resulting flow in each positive row by $\pi_h$ to obtain a distribution $Z_{hj}$ with $\sum_h\pi_h Z_{hj}=1/K$.
+
+To handle arbitrary EOS, replace column $j$ by the probability vector
+\begin{equation}
+ B_j=jP_j-(j-1)P_{j-1},
+ \label{eq:increments}
+\end{equation}
+with the second term zero at $j=1$. The average $n_j/j$ is nonincreasing, since each round has at most as many live responses as the previous one. Hence every old position has nonnegative coefficient in $B_j$. New positions also have nonnegative coefficients and the row sums to one. The sum over $j$ telescopes to $KP_K$. The online weights
+\[
+ w(h)=\sum_{j\le h}Z_{hj}B_j
+\]
+have the required mean. Since $Z_{hj}\le W/K$, the telescoping identity also bounds each weight by $W/N$. All quantities needed by row $h$ are available by that round. \hfill$\square$
+
+\paragraph{Theorem 2 (simultaneous coverage).}
+Fix a feasible expected planned depth $\mu=\E H$ and an integer $d=K/W$. There is a unique law that maximizes $\E n_H$ for every length vector simultaneously. Compute $T_r=0$ for $r\ge K$ and, for $r=K-1,\ldots,0$, set
+\begin{align}
+ T_r&=\max\left\{0,\mu-r,\frac{K-r}{W}+T_{r+d}\right\},\nonumber\\
+ \pi_h&=T_{h-1}-2T_h+T_{h+1}.
+ \label{eq:law}
+\end{align}
+The first line takes linear time, as does differencing after the recursion.
+
+\paragraph{Proof.}
+For any feasible law let $C_r=\E(H-r)_+$, where $x_+=\max(x,0)$. Equation~\ref{eq:suffix} gives $C_r-C_{r+d}\ge(K-r)/W$. Jensen's inequality gives $C_r\ge(\mu-r)_+$. Backward induction yields $C_r\ge T_r$.
+
+To check attainability, start with $(\mu-r)_+$ and repeatedly apply the maximum in Equation~\ref{eq:law} simultaneously at all indices, extending the third term to all $r\ge0$. The update preserves convexity and monotonic decrease because each term has these properties. Entries at and above $K$ stay zero, and each earlier entry stabilizes after finitely many passes. Thus $T$ is decreasing and discretely convex. Feasibility forces $T_r=\mu-r$ for $0\le r\le d$, as every feasible $H$ is at least $d$. The second differences are nonnegative probabilities summing to one, supported on $h\ge d$, with mean $T_0=\mu$. They satisfy Equation~\ref{eq:suffix}. Finally,
+\[
+ \E n_H=\sum_b(\mu-C_{L_b}).
+\]
+Minimizing every $C_r$ maximizes coverage for all lengths. Considering batches with equal lengths determines every $C_r$ and hence the law. \hfill$\square$
+
+Coverage counts observed positions, including ones that may ultimately receive zero weight. It does not measure elapsed time. For instance, a batch that finishes early may use fewer than $H$ decoder rounds.
+
+\section{Allocating weight on observed tokens}
+
+We instantiate Theorem~2 with $K=256$ and $W=4$. For a shared four-block power law inspired by \citet{shopd}, block $j$ of width 64 is reached with probability $j^{-1/2}$. We match its planned mean $\mu=64\sum_{j=1}^4j^{-1/2}\approx178.205$. Write $a=178.5-\mu$ and $b=\mu-178$, so $a+b=1/2$. Table~\ref{tab:stops} gives the resulting distribution and an initial weight assignment.
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{@{}rrl@{}}
+\toprule
+$h$ & $\pi_h$ & Weight vector at cutoff $h$\\
+\midrule
+132 & $a$ & $P_{132}$\\
+133 & $b$ & $P_{133}$\\
+192 & $1/4$ & $3P_{192}-4aP_{132}-4bP_{133}$\\
+256 & $1/4$ & $4P_{256}-3P_{192}$\\
+\bottomrule
+\end{tabular}
+\caption{The coverage rule. The signed expressions combine prefix means. The resulting individual token weights are nonnegative.}
+\label{tab:stops}
+\end{table}
+
+The coverage law specifies when to stop. It leaves freedom in how to assign weights. We use
+\[
+ D=N\E_H\norm{w(H)}_2^2-1
+\]
+as a measure of concentration. Under Equation~\ref{eq:constraints}, $D/N$ is the trace of the coefficient covariance. For independent position gradients with common covariance $\Sigma$, independent of the weights, the expected squared estimation error is $D\,\mathrm{tr}(\Sigma)/N$. Transformer gradients can be strongly correlated. We therefore measure their actual error separately.
+
+\paragraph{Optimizing the last two outcomes.}
+Fix all earlier rows. Let $A_i$ be the probability-weighted coefficient already assigned to position $i$. The final two outcomes have probabilities $p,q>0$ with $q\ge 1/W$. At the penultimate cutoff, $n$ positions are visible and $N\le U$ is known. Choose a row $z$ supported on those positions. The final row is forced by unbiasedness,
+\begin{equation}
+ w_i(K)=(1/N-A_i-pz_i)/q .
+ \label{eq:last}
+\end{equation}
+To ensure validity for every continuation up to $U$, including the endpoint, it suffices to impose
+\begin{align}
+ \sum_i z_i&=1,\quad 0\le z_i\le c_i,\nonumber\\
+ c_i&=\min\{W/U,(1/U-A_i)/p\}.
+ \label{eq:box}
+\end{align}
+These conditions are necessary if $U$ is attainable. The final cap follows from $1/(qN)\le W/N$.
+
+\paragraph{Proposition 3 (causal projection).}
+Given feasible previous rows and a nonempty constraint set in Equation~\ref{eq:box}, the same $z$ minimizes $D$ for every possible final count:
+\begin{equation}
+ z_i=\min\{c_i,(\lambda-A_i/(p+q))_+\}.
+ \label{eq:projection}
+\end{equation}
+Here $\lambda$ makes the weights sum to one.
+
+\paragraph{Proof.}
+Substitute Equation~\ref{eq:last} into $p\norm{z}^2+q\norm{w(K)}^2$. All terms involving both $z$ and $N$ are constant on $\sum_i z_i=1$. The remaining objective, up to a constant, is
+\[
+ \frac{p(p+q)}q\norm{z+A/(p+q)}^2 .
+\]
+Its strictly convex projection onto the constrained simplex gives Equation~\ref{eq:projection} by the first-order conditions. The unknown future count has disappeared from the optimization. \hfill$\square$
+
+\paragraph{Projected rule.}
+Keep $P_{132}$ and change the second row to $(P_{133}-aP_{132})/(1-a)$. Let $A$ be the weighted sum of these two rows. At round 192 choose $U=n_{192}+64c$, where $c$ counts responses reaching 192, including those ending exactly there. This conservative bound is reconstructible from either later outcome. Apply Equation~\ref{eq:projection} with $p=q=1/4$, then Equation~\ref{eq:last}. Only three groups of positions have distinct $A_i$, so the projection uses a few global counts. Appendix~\ref{app:feasible} proves feasibility and compares concentration to Table~\ref{tab:stops}.
+
+\section{Experimental design}
+
+\paragraph{Training.}
+Two 80\,GB NVIDIA A800 GPUs each hold a frozen Qwen3-8B teacher and a Qwen3-0.6B student \citep{qwen}. The student trains rank-8 LoRA adapters on query and value projections with scaling factor two \citep{lora}. Embeddings and output heads stay fixed. We use fused AdamW at $10^{-5}$, 16 prompts per rank and full-softmax sampling at temperature one. A single cutoff is shared across both ranks. All observed positions use the complete 151,936-token reverse KL. We pack sequences for the training pass. Model matrix products use BF16 operands, with FP32 logit reductions and FP32 student residuals.
+
+\paragraph{Data.}
+A local GSM8K subset supplies 1,191 training and 128 validation questions. A separate file contains 1,319 disjoint test questions \citep{gsm}. We partition integer-answer questions from the MATH training set into 3,386 training, 128 validation and 1,024 held-out questions \citep{math}. We refer to this local partition as MATH-Int. Its scores are specific to this split. We also measure speed on MBPP+ prompts \citep{mbpp}, and on GSM8K with a Qwen3-14B teacher or a Qwen3-4B-Instruct-2507 student.
+
+\paragraph{A full-generation control.}
+To avoid crediting truncation for ordinary decoder improvements, we first optimized the full rollout path. On the same variable-length FlashAttention backend \citep{flash}, we overlapped base and adapter projections, reduced cache reads from finished responses, fused token bookkeeping, and preserved accumulation order for small adapter products. Across three paired runs of 100 updates, both paths processed 1,583,496 positions each. Sampled IDs, KL, gradients, trainable parameters, and AdamW states matched at every step. Throughput rose from 3,579 to 3,847 tokens/s ($+7.49\%$). This equality holds for the tested executions. The following comparisons use the same decoder within each pair. We report decoder gains separately, including a further kernel ablation in Appendix~\ref{app:kernel}.
+
+\paragraph{Three experiments isolate three effects.}
+First, at 24 states per task (eight seeds at updates 0, 4, and 16), we run every cutoff branch. We verify common prefixes and EOS decisions and compare against dense full-vocabulary automatic differentiation. We compute
+\[
+ R=\frac{\sum_h\pi_h\norm{\widehat G_h-G}^2}{\norm{G}^2}
+\]
+over all trainable parameters and average $R$ across states. We also check the error of $\sum_h\pi_h\widehat G_h$ to distinguish numerical error from sampling noise.
+
+Second, at 48 matched starting states per workload, we draw actual cutoffs. Each comparison restores the student and optimizer, rotates execution order, and commits only the full update. Timings include generation, both model forward passes, KL, backpropagation, communication and the optimizer. We take the slower synchronized rank and divide total observed response tokens by total training seconds. Every observed position counts even if its coefficient is zero. We exclude model loading, compilation and diagnostic logging.
+
+Third, we train separate students. Equal-time runs compare the original coverage weights in Table~\ref{tab:stops} with full generation. For fixed-step training we use twelve new seeds per task and four students per seed, giving 96 runs of 100 updates each. All use a 256-token training limit. The first ten full updates match exactly. The three shortened arms then share 90 scheduled cutoffs and prompt orders, with each student producing its own samples. The common cutoff distribution isolates reweighting. After the students diverge, identical budgets need not yield identical tokens.
+
+\section{Results}
+
+\subsection{What does correcting the gradient cost?}
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Allocation & GSM8K & MATH-Int\\
+\midrule
+Shared power law & .24588 & .48925\\
+Direct mean & \textbf{.04594} & \textbf{.18577}\\
+Coverage & .12622 & .53937\\
+Projected & .11008 & .50949\\
+\bottomrule
+\end{tabular}
+\caption{Mean relative gradient MSE $R$ at 24 states per task. The last three rows share cutoffs. Direct averaging has the smallest error here but changes the conditional mean.}
+\label{tab:mse}
+\end{table}
+
+Relative to coverage weights, projection reduces mean $R$ by 12.78\% on GSM8K (95\% interval 7.45 to 18.28) and 5.54\% on MATH-Int (4.14 to 7.18). It improves 22 of 24 and 24 of 24 states, respectively. With BF16 model arithmetic, the largest relative error of the integrated projected gradient is 0.718\% and 0.757\%. In the actual timing draws, the average single-draw relative error reaches 30.5\% and 69.7\%, respectively.
+
+Table~\ref{tab:mse} shows a bias--variance trade-off. Directly averaging observed positions yields lower MSE than projection in every comparison state. Its integrated gradient can deviate from the full gradient by up to 22.57\% and 37.78\%. On MATH-Int even the shared power law has slightly smaller mean MSE than projection. Preserving the conditional mean can be expensive when the omitted suffix carries substantial gradient mass. Appendix~\ref{app:floor} tests a positive weight floor that bounds worst-case variance yet increases observed relative MSE on both tasks.
+
+\begin{table*}[t]
+\centering
+\small
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+Workload & At limit & Full & Projected & Tokens saved & Time saved & Gain & 95\% interval\\
+\midrule
+GSM8K & 9.1 & 3,464 & 3,873 & 10.43 & 19.88 & $+11.79$ & $[8.47,15.80]$\\
+MATH-Int & 67.1 & 4,759 & 4,626 & 23.82 & 21.63 & $-2.79$ & $[-4.33,-1.44]$\\
+MBPP+ & 11.6 & 3,987 & 4,356 & 12.54 & 19.95 & $+9.25$ & $[6.35,12.31]$\\
+GSM8K, 14B teacher & 8.2 & 2,987 & 3,257 & 9.95 & 17.39 & $+9.01$ & $[6.04,12.25]$\\
+GSM8K, 4B student & 8.3 & 832 & 976 & 9.89 & 23.19 & $+17.31$ & $[11.59,23.72]$\\
+\bottomrule
+\end{tabular}
+\caption{Full and projected throughput in observed response tokens/s. All other columns are percentages. At limit counts full responses reaching 256 tokens, including EOS at 256. Each row uses eight seeds and six paired states per seed. The last two rows change one model at a time.}
+\label{tab:speed}
+\end{table*}
+
+\subsection{When do shorter steps improve throughput?}
+
+Let $s_t$ and $s_n$ denote the fractions of training time and positions saved. The fractional throughput gain is exactly $(s_t-s_n)/(1-s_t)$. On GSM8K, a few long responses keep the batch active. The projected schedule saves nearly twice as much time as it discards positions. On MATH-Int, 67.1\% of full responses reach the limit. Removing the late rounds shortens a step by 21.63\% but discards 23.82\% of its supervision (Table~\ref{tab:speed}). This reverses the throughput effect.
+
+We also compare projection with the original coverage allocation on exactly the same 199,250 GSM8K positions. The throughput difference is $+0.21\%$ (95\% interval $[-0.09,0.91]$). Changing the cutoff drives time savings. Reallocating weight primarily changes the gradient.
+
+\subsection{Varying the limit on identical histories}
+\label{sec:limit}
+
+Does the difference between tasks persist when we change the response limit? We ran an additional 72 matched states per task. At each state we used the same prompts, student, sampling noise, and 1,024-position response cache. We verified that all shorter responses matched the longest rollout through their cutoff, including EOS. Each limit uses its own full-generation baseline and the same ratio $\mu/K$. Only the full 256-token update advances the model. The new seeds, cache capacity and sampling design make this a separate experiment from Table~\ref{tab:speed}.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{@{}rrrrr@{}}
+\toprule
+$K$ & At limit & Fewer & Gain & 95\% interval\\
+\midrule
+\multicolumn{5}{@{}l}{GSM8K}\\
+256 & 9.85 & 11.88 & $+11.52$ & $[10.58,12.47]$\\
+512 & 0.61 & 2.10 & $+14.16$ & $[12.05,16.22]$\\
+1,024 & 0.09 & 0.26 & $+2.23$ & $[0.02,5.68]$\\
+\midrule
+\multicolumn{5}{@{}l}{MATH-Int}\\
+256 & 69.23 & 26.19 & $-3.57$ & $[-3.99,-3.16]$\\
+512 & 37.02 & 20.60 & $+6.59$ & $[5.45,7.87]$\\
+1,024 & 13.15 & 14.13 & $+18.07$ & $[16.52,19.88]$\\
+\bottomrule
+\end{tabular}
+\caption{Length intervention. All measures except $K$ are percentages. At limit is the share of full responses reaching $K$. Fewer is the reduction in observed tokens. Gain compares projected and full throughput at that limit.}
+\label{tab:limit}
+\end{table}
+
+On MATH-Int, raising $K$ from 256 to 1,024 increases the throughput gain by 21.64 percentage points (95\% interval $[20.04,23.49]$). At 1,024, truncation removes 14.13\% of positions while saving 27.27\% of step time. On GSM8K the corresponding gain falls by 9.29 points ($[-11.88,-5.58]$). Almost all responses end naturally well before 1,024, leaving only 2.44\% of time to be saved by this schedule. The two-sided paired sign tests for changes in gain give Holm-adjusted $p=0.00098$ and $0.00635$, respectively. Longer limits change the underlying training target. These measurements establish a change in throughput only.
+
+\input{tradeoff}
+\subsection{Does later supervision change learning?}
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Method & Early & Late & All & Acc.\\
+\midrule
+\multicolumn{5}{@{}l}{GSM8K}\\
+Full & .52893 & .31358 & .50326 & 54.53\\
+Direct & .52808 & .31822 & .50306 & 54.50\\
+Coverage & .53364 & .31527 & .50761 & 54.28\\
+Projected & .53363 & .31509 & .50758 & 54.59\\
+\midrule
+\multicolumn{5}{@{}l}{MATH-Int}\\
+Full & .24434 & .22599 & .23833 & 44.31\\
+Direct & .24470 & .22823 & .23931 & 44.72\\
+Coverage & .24792 & .22817 & .24146 & 44.50\\
+Projected & .24763 & .22808 & .24123 & 44.50\\
+\bottomrule
+\end{tabular}
+\caption{After 100 updates, averaged over 12 paired seeds per task. Reverse KL is evaluated on fixed initial-student prefixes. Early covers positions 1--160 and late covers 161--256. Accuracy is greedy test accuracy in percent.}
+\label{tab:fit}
+\end{table}
+
+Within each seed we evaluate all fitted students on fixed initial-student validation histories. We specified the position-160 split before the replication and adjusted four two-sided paired sign tests together using Holm's procedure. On GSM8K, projection reduces late KL relative to direct averaging by 0.00314 on average, with improvements in all 12 seeds ($p=0.00195$). Coverage improves 11 of 12 ($p=0.01904$). On MATH-Int, the respective reductions are 0.00015 and 0.00006, with improvements in seven and six seeds (both adjusted $p=1$). The consistent GSM8K result does not replicate on MATH-Int.
+
+Figure~\ref{fig:trade} shows the GSM8K trade-off. In all twelve seeds, early KL rises and late KL falls. Let $r$ be the share of late tokens in a seed's fixed validation histories. Then
+\[
+ \Delta_{\rm all}=(1-r)\Delta_{\rm early}+r\Delta_{\rm late}.
+\]
+On GSM8K the late share ranges from 9.94\% to 13.80\%. In every seed, the cost on early positions dominates the benefit on late positions. On average, early KL rises by 0.00555 and overall KL rises by 0.00452 (Table~\ref{tab:fit}). Full generation retains the lowest late KL. The projected arm answers only 14 more questions correctly than direct averaging across 15,828 paired seed--question outcomes. The difference is $+0.09$ percentage points (95\% interval $[-0.85,1.00]$). Extending the GSM8K test limit to 512 raises accuracy to 58.15\% for projection and 57.54\% for direct averaging, a difference of $+0.61$ points ($[-0.35,1.58]$). On MATH-Int the corresponding difference is $-0.22$ points ($[-1.11,0.63]$). All three intervals include zero.
+
+\paragraph{Equal elapsed time.}
+Across six seeds per task, coverage weights give 7.57\% more observed tokens/s than full generation on GSM8K over 300 seconds. Accuracy moves from 58.10\% to 58.50\% ($+0.40$ points, interval $[-0.57,1.38]$). On MATH-Int over 150 seconds, throughput falls 4.30\% and accuracy moves from 44.35\% to 43.83\% ($-0.52$ points, interval $[-1.55,0.47]$). Reference-answer negative log-likelihood rises from 1.447 to 1.908 and from 1.285 to 1.430, respectively, relative to initialization. We see no reliable evidence that better late teacher agreement translates into more correct answers.
+
+\subsection{Does the late effect extend beyond training?}
+
+We evaluate the same 96 final students at positions 257--512, beyond their training limit. For each test question we fix two greedy histories, one from the initial student and one from the teacher. We include every history reaching position 257 regardless of answer correctness and weight positions equally. This separates the distribution used for evaluation from the trained student's own tendency to generate long answers.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{@{}llrrr@{}}
+\toprule
+Task & Source & Items & $\Delta$ KL & Lower\\
+\midrule
+GSM8K & Student & 108 & $-4.016$ & 12/12\\
+ & Teacher & 178 & $-7.342$ & 12/12\\
+MATH-Int & Student & 716 & $-0.519$ & 12/12\\
+ & Teacher & 761 & $+0.510$ & 0/12\\
+\bottomrule
+\end{tabular}
+\caption{Beyond the training limit. Change in KL ($10^{-3}$ nats/token) from direct averaging to projection. Items counts questions reaching position 257. Lower counts seeds with a reduction.}
+\label{tab:beyond}
+\end{table}
+
+On GSM8K the projected estimator improves agreement on both sources of prefixes. On MATH-Int the direction reverses between sources in every seed (Table~\ref{tab:beyond}). Each of the four directional patterns has two-sided Holm-adjusted $p=0.00195$ in this separate test family. The sources also select different subsets of questions through EOS. These comparisons cannot isolate the effect of prefix text from that of question selection, or establish better autonomous reasoning.
+
+\section{Related work}
+
+\paragraph{Partial on-policy supervision.}
+\citet{partial} investigate whether student rollouts must finish before distillation. STOPD uses stochastic per-response truncation and inverse-probability correction of token-gradient sums \citep{stopd}. SH-OPD considers a shared stochastic horizon and the distribution of supervision across positions \citep{shopd}. Distillation without completion combines shortened rollouts with restricted vocabulary feedback \citep{dwc}. We keep full vocabulary feedback and study the denominator induced by the current batch's latent EOS pattern. The shared cutoff and the idea of correcting truncation both have precedents. Our feasibility question imposes simultaneous constraints on support, normalization, the per-token cap and the conditional mean.
+
+\paragraph{Randomized truncation and allocation.}
+Unbiased estimators of cumulative costs and random truncation schedules have been studied in simulation \citep{cui,kahale}. Randomized telescoping also supports gradient estimation through iterative computations \citep{beatson}. Equation~\ref{eq:increments} uses a telescoping identity with a nonnegativity property supplied by the declining active count. This allows a common allocation to work for every possible continuation. Capped-simplex projection is a standard optimization operation \citep{wang}. The cancellation of the unknown denominator in Proposition~3 makes that operation available before the final tokens are observed.
+
+\section{Conclusion}
+
+The suffix constraints identify precisely which shared cutoffs can preserve a capped, normalized batch gradient. The coverage law controls which positions are observed, and projection reallocates their weights. These decisions have distinct consequences. A larger length limit turns a throughput loss into a gain on MATH-Int, yet leaves little room for savings on GSM8K at 1,024. Even where reweighting consistently improves late agreement, it can worsen agreement overall. We recommend reporting both segment-level losses and accuracy alongside throughput.
+
+\section*{Limitations}
+
+The theory conditions on a fixed latent batch. It does not establish convergence of the optimizer or equivalence of future trajectories. The coverage optimum assumes a shared cutoff drawn independently of the current responses and a fixed expected planned depth. Adaptive stopping, continuous admission of new requests, and asynchronous serving change this setting. Throughput counts observed positions rather than informative gradients.
+
+Our experiments use short LoRA runs, a single hardware configuration and local subsets. Extending the teacher and student sizes tests timing only. No code correctness claim follows from the MBPP+ measurements. Different comparisons reuse questions. The confidence intervals do not account for earlier design exploration. We adjust tests within each stated family. The comparisons share data and provide no independent external replication. The equal-time and fixed-update experiments address different questions. We do not infer that any estimator preserves accuracy within a given margin.
+
+\section*{Ethical considerations}
+
+The study evaluates mathematical and programming prompts. Distillation can reproduce teacher errors, including incorrect intermediate reasoning, even if the two distributions become closer. We evaluate numerical answers and distributional agreement only. Deployment would require independent evaluation of correctness, safety, and data permissions for the intended application.
+
+\bibliography{references}
+
+\appendix
+\section{Feasibility of the projected allocation}
+\label{app:feasible}
+Write $P_0,P_1,P_2,P_3$ in this appendix for the uniform measures at 132, 133, 192 and 256, and $n_j$ for the corresponding counts. The declining active count implies that $n_1/n_0\le133/132$, $n_2/n_0\le192/132$ and $N/n_2\le4/3$.
+
+The first two projected rows are $P_0$ and $z_1=(P_1-aP_0)/(1-a)$. The latter is nonnegative since $a\le n_0/n_1$. Both obey the cap by the count inequalities. With $A=aP_0+bz_1$, we have
+\[
+ A=\frac{a}{2(1-a)}P_0+\frac{b}{1-a}P_1 .
+\]
+The two coefficients are nonnegative and sum to $1/2$. Thus $A_i\le 1/(2n_0)$. A feasible third row is $\widetilde z_2=3P_2-4A$. Nonnegativity follows from $n_2/n_0<3/2$. Since $U/n_2\le4/3$, $3/n_2\le4/U$, proving both upper bounds in Equation~\ref{eq:box}. Its last row is $4P_3-3P_2$, which is nonnegative by $N/n_2\le4/3$ and satisfies the cap. The same argument applies to Table~\ref{tab:stops} with $A=aP_0+bP_1$.
+
+For a direct comparison, put $k=a/(1-a)$ and $v=P_1-P_0$. Relative to Table~\ref{tab:stops}, the feasible construction just given changes the second row by $kv$ and the third by $-4bkv$. The last row is unchanged. We have $\langle P_1,v\rangle=\langle P_2,v\rangle=0$ and $\langle P_0,v\rangle=-\norm{v}^2$. Expanding gives a change in expected squared weight norm of
+\[
+ bk\big((1+4b)k-8a\big)\norm{v}^2\le0 .
+\]
+The inequality uses $a+b=1/2$ and $0<a<1/2$. The projection can only decrease this quantity further. This bound on coefficients is independent of correlations among actual gradients.
+
+\section{An implementation using prefix counts}
+\label{app:implementation}
+
+All counts are global across the two ranks. Sampling the same uniform variate on both ranks chooses a common cutoff. At 132 and 133 we evaluate the first two rows directly. For either later outcome compute the counts $n_0,n_1,n_2$ of Appendix~\ref{app:feasible} and the count through 191. The difference between the counts through 192 and 191 is the number of responses reaching position 192.
+
+The entries of $A$ are constant within rounds 1--132, round 133, and rounds 134--192, with zero assigned beyond 192. For each nonempty group $j$ let $m_j$ be its size and $A_j$ its common coefficient. Solve
+\[
+ \sum_j m_j\min\{4/U-4A_j,(\lambda-2A_j)_+\}=1 .
+\]
+A scalar bisection suffices. Our implementation starts with $2/n_2-2A_j$ and redistributes excess to unsaturated groups in decreasing order of $A_j$. At 256 reconstruct the third row using the same counts and form the residual in Equation~\ref{eq:last}. The teacher evaluates only observed prefixes. The weights multiply per-token gradients before backpropagation. No gradient passes through a count or sampled cutoff.
+
+\section{Evaluation details}
+
+For the five-workload timing panel and the four-stop gradient panel we use 20,000 paired bootstrap draws, resampling seeds and then matched states within seeds. For each shorter rollout we verify that the token IDs and EOS decisions agree with the corresponding prefix of the full rollout. We separately evaluate the full gradient by automatic differentiation of a dense FP32 log-softmax objective in position chunks. The full and shortened training paths use the same frozen vocabulary heads.
+
+In fixed-update training, the final checkpoint is chosen by step number. Validation histories come from the initial student for each seed. We aggregate by valid tokens within each segment, then average over seeds. The planned late-position contrasts compare each of two corrections to the same direct mean in each of two tasks. The four tests at positions 257--512 constitute a separate family specified before the replication. In each family we omit ties and use training seeds as the sampling units. For accuracy differences, we resample seed indices and question IDs independently while keeping method pairs intact, using 10,000 draws. Multiple appearances of a question are therefore not treated as independent new questions.
+
+The primary greedy test limits are 256 tokens on GSM8K and 512 on MATH-Int. We additionally decode GSM8K at 512 for sensitivity. We use the marked final number or, if absent, the last numeric match for GSM8K. We use the last boxed answer for MATH-Int. We retain unfinished responses and apply the same scoring rules. Equal-time runs select the last complete update within the budget, including the ten common full updates and excluding validation and checkpoint writes.
+
+\paragraph{Length intervention.}
+In Section~\ref{sec:limit}, each of 12 new seeds per task supplies six states. We draw independently within six equal strata of the unit interval and randomly assign one draw to each state. The three limits share that draw. We rotate the six methods in balanced order and resample entire seeds 20,000 times to keep the stratification intact. The primary contrast is the change in relative throughput gain between 1,024 and 256, adjusted across the two tasks.
+
+\section{Additional full-rollout controls}
+\label{app:kernel}
+
+A follow-up decoder replaces the attention output and vocabulary projections with tiled matrix kernels and changes embedding lookup and sampling reductions. We screened candidates for matching active logits before measuring them on 48 new states per task. Relative to the original variable-length decoder, throughput increased by 15.09\% on GSM8K (95\% interval $[14.71,15.42]$) and 11.41\% on MATH-Int ($[10.81,11.95]$). All 96 comparisons matched sampled tokens, KL, gradients, parameters and optimizer state.
+
+In a separate comparison against our first optimized decoder, three continuous GSM8K runs of 100 updates each matched on 1,587,782 positions per arm. Throughput rose from 3,832 to 4,073 tokens/s ($+6.30\%$, interval $[6.16,6.47]$). These gains come from different paired experiments and cannot be added to the truncation gains. They are specific to the tested shapes and numerical kernels.
+
+\section{Positive weights and worst-case variance}
+\label{app:floor}
+
+Some observed tokens may get zero weight under the coverage rule. Suppose we additionally require $w_i(H)\ge\rho/n_H$ for every observed token. Define the population variance $V=N^{-1}\sum_i\norm{g_i-G}^2$. With nested visible sets and Equation~\ref{eq:constraints},
+\[
+ \E\norm{\widehat G-G}^2\le (1-\rho)V.
+\]
+Indeed, for any pair let $j$ become visible last. Whenever $w_j>0$, position $i$ has weight at least $\rho/N$. Thus $\E[w_iw_j]\ge\rho/N^2$. Expanding the weighted within-draw variance gives
+\begin{align*}
+ \E\norm{\widehat G-G}^2
+ &=V-\tfrac12\sum_{i,j}\E[w_iw_j]\norm{g_i-g_j}^2\\
+ &\le (1-\rho)V .
+\end{align*}
+
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{@{}rrl@{}}
+\toprule
+$h$ & $\pi_h$ & Prefix mixture $(j,\alpha_j)$\\
+\midrule
+112 & 0.2721387 & $(112,1.0000000)$\\
+\addlinespace[2pt]
+113 & 0.0246420 & $(113,1.0000000)$\\
+\addlinespace[2pt]
+151 & 0.1834589 & $(112,-1.2465049)$\\
+ &  & $(113,-0.1128701)$\\
+ &  & $(151,2.3593750)$\\
+\addlinespace[2pt]
+152 & 0.0344664 & $(112,-1.2608326)$\\
+ &  & $(113,-0.1141674)$\\
+ &  & $(152,2.3750000)$\\
+\addlinespace[2pt]
+204 & 0.2352941 & $(151,-1.8396050)$\\
+ &  & $(152,-0.3478950)$\\
+ &  & $(204,3.1875000)$\\
+\addlinespace[2pt]
+256 & 0.2500000 & $(204,-3.0000000)$\\
+ &  & $(256,4.0000000)$\\
+\bottomrule
+\end{tabular}
+\caption{Six-stop schedule. Each row group gives one weight vector $\sum_j\alpha_jP_j$, where $P_j$ is uniform through round $j$. Numbers are rounded. The signed mixture coefficients yield positive individual token weights.}
+\label{tab:six}
+\end{table}
+
+We tested $\rho=4/17$ at the same mean depth and fourfold cap using six cutoffs of 112, 113, 151, 152, 204 and 256 (Table~\ref{tab:six}). The bound is tight for this schedule. On a full-length batch let the signal indicate the final 52 rounds. Only the 256 branch observes them, with probability $1/4$ and weight $4/N$ per position. The ratio of estimation error variance to population variance is $3(52/256)/(1-52/256)=13/17$.
+
+Each task uses 12 additional seeds evaluated at steps 0, 4 and 16. We integrate all cutoff outcomes. On GSM8K, mean relative gradient MSE rises from 0.10658 for four-stop projection to 0.12475 for the six-stop rule, an increase of 17.05\% (95\% interval $[11.17,24.46]$). On MATH-Int it rises from 0.51561 to 0.53196, an increase of 3.17\% ($[1.38,4.95]$). Intervals resample whole seeds. The bound uses the population variance, whereas relative MSE divides by the squared full gradient norm. The comparison changes both the stopping law and the weights. It does not identify a causal effect of the floor alone.
+
+\end{document}

@@ -1,0 +1,32 @@
+[
+  {
+    "file": "liger_kernel/ops/fused_linear_jsd.py",
+    "url": "https://github.com/linkedin/Liger-Kernel/blob/main/src/liger_kernel/ops/fused_linear_jsd.py",
+    "blob_sha": "e5bc572f9e3864df974188f709bd4a7c3b7eb3ff"
+  },
+  {
+    "file": "liger_kernel/utils.py",
+    "url": "https://github.com/linkedin/Liger-Kernel/blob/main/src/liger_kernel/utils.py",
+    "blob_sha": "5ec5040c2511dc772b3c9e3721040eb72b172215"
+  },
+  {
+    "file": "liger_kernel/ops/utils.py",
+    "url": "https://github.com/linkedin/Liger-Kernel/blob/main/src/liger_kernel/ops/utils.py",
+    "blob_sha": "83ae093cf0ac69fb33b2f95b1c72656f5a63a6d3"
+  },
+  {
+    "file": "liger_kernel/LICENSE",
+    "url": "https://github.com/linkedin/Liger-Kernel/blob/main/LICENSE",
+    "blob_sha": "d2fcc2b1c4384d0bcd1424b7f83db8e48fa753f6"
+  },
+  {
+    "file": "nitrobrew/LICENSE",
+    "url": "https://github.com/tilde-research/nitrobrew-release/blob/main/LICENSE",
+    "blob_sha": "d645695673349e3947e8e5ae42332d0ac3164cd7"
+  },
+  {
+    "file": "nitrobrew/nitrobrew.py",
+    "url": "https://github.com/tilde-research/nitrobrew-release/blob/main/nitrobrew.py",
+    "blob_sha": "ca1a6a55866f1fcc979a234913f4bb984ad2ec5d"
+  }
+]
